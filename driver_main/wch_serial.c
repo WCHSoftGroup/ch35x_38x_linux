@@ -2856,7 +2856,8 @@ static _INLINE_ void ser_receive_chars(struct wch_ser_port *sp,
 			(void)READ_UART_RX(sp);
 			lsr = READ_UART_LSR(sp);
 			if (lsr == 0xff) {
-				lsr = 0x01;
+				lsr = 0;
+				break;
 			}
 		} while ((lsr & (UART_LSR_DR | UART_LSR_BI)) &&
 			 (max_count-- > 0));
