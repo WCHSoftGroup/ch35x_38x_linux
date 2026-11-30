@@ -2837,7 +2837,7 @@ static _INLINE_ void ser_receive_chars(struct wch_ser_port *sp,
 				       unsigned char *status,
 				       unsigned char iir)
 {
-	struct tty_struct *tty = sp->port.info->tty;
+	struct tty_struct *tty;
 	unsigned char ch = 0;
 	int max_count = 256;
 	unsigned char lsr = *status;
@@ -2846,6 +2846,25 @@ static _INLINE_ void ser_receive_chars(struct wch_ser_port *sp,
 	unsigned char rbuf[256];
 	int readcont = 0;
 	int count;
+
+#if (LINUX_VERSION_CODE <= KERNEL_VERSION(3, 8, 13))
+	if (!sp->port.info || !sp->port.info->tty) {
+#else
+	if (!sp->port.info || !sp->port.info->tty || !sp->port.state) {
+#endif
+		do {
+			(void)READ_UART_RX(sp);
+			lsr = READ_UART_LSR(sp);
+			if (lsr == 0xff) {
+				lsr = 0;
+				break;
+			}
+		} while ((lsr & (UART_LSR_DR | UART_LSR_BI)) &&
+			 (max_count-- > 0));
+		*status = lsr;
+		return;
+	}
+	tty = sp->port.info->tty;
 
 	do {
 		if (iir == UART_IIR_RDI) {
@@ -3564,6 +3583,7 @@ extern int wch_ser_interrupt(struct wch_board *sb,
 			     struct wch_ser_port *first_sp)
 {
 	struct wch_ser_port *sp;
+	struct wch_ser_port *base_sp;
 	int i;
 	int index_start = 0, index_end = 0;
 	int max;
@@ -3713,31 +3733,41 @@ extern int wch_ser_interrupt(struct wch_board *sb,
 
 			/* handle CH438 #3 */
 			if ((irqbits & 0x80000000) == 0) {
-				sp = first_sp + 0x14;
-				ch438irqbits =
-					READ_INTERRUPT_VECTOR_BYTE(sp) &
-					sp->port.vector_mask;
-				if (ch438irqbits != 0) {
-					for (i = 0; i < 0x08; i++) {
-						if (ch438irqbits &
-						    (1 << i)) {
-							sp += i;
-							iir = READ_UART_IIR(
-								      sp) &
-							      0x0f;
-							if (iir &
-							    UART_IIR_NO_INT) {
-								continue;
-							} else {
-								handled =
-									true;
-								spin_lock(
-									&sp->port.lock);
-								ser_handle_port(
-									sp,
-									iir);
-								spin_unlock(
-									&sp->port.lock);
+				base_sp = first_sp + 0x14;
+				if ((base_sp - first_sp) < max) {
+					ch438irqbits =
+						READ_INTERRUPT_VECTOR_BYTE(
+							base_sp) &
+						base_sp->port.vector_mask;
+					if (ch438irqbits != 0) {
+						for (i = 0; i < 0x08; i++) {
+							if (ch438irqbits &
+							    (1 << i)) {
+								sp = base_sp +
+								     i;
+								if ((sp -
+								     first_sp) >=
+									    max ||
+								    !sp->port.iobase) {
+									continue;
+								}
+								iir = READ_UART_IIR(
+									      sp) &
+								      0x0f;
+								if (iir &
+								    UART_IIR_NO_INT) {
+									continue;
+								} else {
+									handled =
+										true;
+									spin_lock(
+										&sp->port.lock);
+									ser_handle_port(
+										sp,
+										iir);
+									spin_unlock(
+										&sp->port.lock);
+								}
 							}
 						}
 					}
@@ -3745,49 +3775,61 @@ extern int wch_ser_interrupt(struct wch_board *sb,
 			}
 			/* handle CH438 #2 */
 			if ((irqbits & 0x40000000) == 0) {
-				sp = first_sp + 0x0C;
-				ch438irqbits =
-					READ_INTERRUPT_VECTOR_BYTE(sp) &
-					sp->port.vector_mask;
-				if (ch438irqbits != 0) {
-					if (first_sp->port.pb_info
-							    .device_id ==
-						    DEVICE_ID_WCH_CH384_28S ||
-					    first_sp->port.pb_info
-							    .device_id ==
-						    DEVICE_ID_WCH_CH384_20S) {
+				base_sp = first_sp + 0x0C;
+				if ((base_sp - first_sp) < max) {
+					ch438irqbits =
+						READ_INTERRUPT_VECTOR_BYTE(
+							base_sp) &
+						base_sp->port.vector_mask;
+					if (ch438irqbits != 0) {
 						index_start = 0;
-						index_end = 0x08;
-					} else if (first_sp->port.pb_info
-							   .device_id ==
-						   DEVICE_ID_WCH_CH384_16HS) {
-						sp--;
-						index_start = 1;
-						index_end = 0x06;
-					}
+						index_end = 0;
+						if (first_sp->port.pb_info
+								    .device_id ==
+							    DEVICE_ID_WCH_CH384_28S ||
+						    first_sp->port.pb_info
+								    .device_id ==
+							    DEVICE_ID_WCH_CH384_20S) {
+							index_start = 0;
+							index_end = 0x08;
+						} else if (first_sp->port.pb_info
+								   .device_id ==
+							   DEVICE_ID_WCH_CH384_16HS) {
+							base_sp--;
+							index_start = 1;
+							index_end = 0x06;
+						}
 
-					for (i = index_start;
-					     i < index_end; i++) {
-						if (ch438irqbits &
-						    (1 << i)) {
-							sp += i -
-							      index_start;
-							iir = READ_UART_IIR(
-								      sp) &
-							      0x0f;
-							if (iir &
-							    UART_IIR_NO_INT) {
-								continue;
-							} else {
-								handled =
-									true;
-								spin_lock(
-									&sp->port.lock);
-								ser_handle_port(
-									sp,
-									iir);
-								spin_unlock(
-									&sp->port.lock);
+						for (i = index_start;
+						     i < index_end; i++) {
+							if (ch438irqbits &
+							    (1 << i)) {
+								sp = base_sp +
+								     (i -
+								      index_start);
+								if ((sp -
+								     first_sp) >=
+									    max ||
+								    !sp->port.iobase) {
+									continue;
+								}
+								iir = READ_UART_IIR(
+									      sp) &
+								      0x0f;
+								if (iir &
+								    UART_IIR_NO_INT) {
+									continue;
+								} else {
+									handled =
+										true;
+									spin_lock(
+										&sp->port.lock);
+									ser_handle_port(
+										sp,
+										iir);
+									spin_unlock(
+										&sp->port.lock);
+								}
 							}
 						}
 					}
@@ -3806,67 +3848,79 @@ extern int wch_ser_interrupt(struct wch_board *sb,
 					    DEVICE_ID_WCH_CH384_16HS ||
 				    first_sp->port.pb_info.device_id ==
 					    DEVICE_ID_WCH_CH384_20S) {
-					sp = first_sp + 0x04;
+					base_sp = first_sp + 0x04;
 				} else {
 					/* CH384_8S */
-					sp = first_sp;
+					base_sp = first_sp;
 				}
-				ch438irqbits =
-					READ_INTERRUPT_VECTOR_BYTE(sp) &
-					sp->port.vector_mask;
-				if (ch438irqbits != 0) {
-					if (first_sp->port.pb_info
-							    .device_id ==
-						    DEVICE_ID_WCH_CH384_28S ||
-					    first_sp->port.pb_info
-							    .device_id ==
-						    DEVICE_ID_WCH_CH384_20S) {
+				if ((base_sp - first_sp) < max) {
+					ch438irqbits =
+						READ_INTERRUPT_VECTOR_BYTE(
+							base_sp) &
+						base_sp->port.vector_mask;
+					if (ch438irqbits != 0) {
 						index_start = 0;
-						index_end = 0x08;
-					} else if (first_sp->port.pb_info
-							   .device_id ==
-						   DEVICE_ID_WCH_CH384_8HS) {
-						index_start = 2;
-						index_end = 0x06;
-					} else if (first_sp->port.pb_info
-							   .device_id ==
-						   DEVICE_ID_WCH_CH384_10HS) {
-						index_start = 1;
-						index_end = 0x07;
-					} else if (first_sp->port.pb_info
-							   .device_id ==
-						   DEVICE_ID_WCH_CH384_16HS) {
-						index_start = 1;
-						index_end = 0x08;
-					} else if (first_sp->port.pb_info
-							   .device_id ==
-						   DEVICE_ID_WCH_CH384_8S) {
-						index_start = 0;
-						index_end = 0X08;
-					}
+						index_end = 0;
+						if (first_sp->port.pb_info
+								    .device_id ==
+							    DEVICE_ID_WCH_CH384_28S ||
+						    first_sp->port.pb_info
+								    .device_id ==
+							    DEVICE_ID_WCH_CH384_20S) {
+							index_start = 0;
+							index_end = 0x08;
+						} else if (first_sp->port.pb_info
+								   .device_id ==
+							   DEVICE_ID_WCH_CH384_8HS) {
+							index_start = 2;
+							index_end = 0x06;
+						} else if (first_sp->port.pb_info
+								   .device_id ==
+							   DEVICE_ID_WCH_CH384_10HS) {
+							index_start = 1;
+							index_end = 0x07;
+						} else if (first_sp->port.pb_info
+								   .device_id ==
+							   DEVICE_ID_WCH_CH384_16HS) {
+							index_start = 1;
+							index_end = 0x08;
+						} else if (first_sp->port.pb_info
+								   .device_id ==
+							   DEVICE_ID_WCH_CH384_8S) {
+							index_start = 0;
+							index_end = 0X08;
+						}
 
-					for (i = index_start;
-					     i < index_end; i++) {
-						if (ch438irqbits &
-						    (1 << i)) {
-							sp += i -
-							      index_start;
-							iir = READ_UART_IIR(
-								      sp) &
-							      0x0f;
-							if (iir &
-							    UART_IIR_NO_INT) {
-								continue;
-							} else {
-								handled =
-									true;
-								spin_lock(
-									&sp->port.lock);
-								ser_handle_port(
-									sp,
-									iir);
-								spin_unlock(
-									&sp->port.lock);
+						for (i = index_start;
+						     i < index_end; i++) {
+							if (ch438irqbits &
+							    (1 << i)) {
+								sp = base_sp +
+								     (i -
+								      index_start);
+								if ((sp -
+								     first_sp) >=
+									    max ||
+								    !sp->port.iobase) {
+									continue;
+								}
+								iir = READ_UART_IIR(
+									      sp) &
+								      0x0f;
+								if (iir &
+								    UART_IIR_NO_INT) {
+									continue;
+								} else {
+									handled =
+										true;
+									spin_lock(
+										&sp->port.lock);
+									ser_handle_port(
+										sp,
+										iir);
+									spin_unlock(
+										&sp->port.lock);
+								}
 							}
 						}
 					}
@@ -3876,9 +3930,7 @@ extern int wch_ser_interrupt(struct wch_board *sb,
 				sp = first_sp;
 				iir = READ_UART_IIR(sp) & 0x0f;
 
-				if (iir & UART_IIR_NO_INT) {
-					continue;
-				} else {
+				if (!(iir & UART_IIR_NO_INT)) {
 					handled = true;
 					spin_lock(&sp->port.lock);
 					ser_handle_port(sp, iir);
@@ -3889,9 +3941,7 @@ extern int wch_ser_interrupt(struct wch_board *sb,
 				sp = first_sp + 0x01;
 				iir = READ_UART_IIR(sp) & 0x0f;
 
-				if (iir & UART_IIR_NO_INT) {
-					continue;
-				} else {
+				if (!(iir & UART_IIR_NO_INT)) {
 					handled = true;
 					spin_lock(&sp->port.lock);
 					ser_handle_port(sp, iir);
@@ -3902,9 +3952,7 @@ extern int wch_ser_interrupt(struct wch_board *sb,
 				sp = first_sp + 0x02;
 				iir = READ_UART_IIR(sp) & 0x0f;
 
-				if (iir & UART_IIR_NO_INT) {
-					continue;
-				} else {
+				if (!(iir & UART_IIR_NO_INT)) {
 					handled = true;
 					spin_lock(&sp->port.lock);
 					ser_handle_port(sp, iir);
@@ -3915,9 +3963,7 @@ extern int wch_ser_interrupt(struct wch_board *sb,
 				sp = first_sp + 0x03;
 				iir = READ_UART_IIR(sp) & 0x0f;
 
-				if (iir & UART_IIR_NO_INT) {
-					continue;
-				} else {
+				if (!(iir & UART_IIR_NO_INT)) {
 					handled = true;
 					spin_lock(&sp->port.lock);
 					ser_handle_port(sp, iir);
@@ -3966,17 +4012,15 @@ extern int wch_ser_interrupt(struct wch_board *sb,
 
 				iir = READ_UART_IIR(sp) & 0x0f;
 
-				if (iir & UART_IIR_NO_INT) {
-					continue;
-				} else {
+				if (!(iir & UART_IIR_NO_INT)) {
 					handled = true;
 					spin_lock(&sp->port.lock);
 					ser_handle_port(sp, iir);
 					spin_unlock(&sp->port.lock);
+					outb(inb(sp->port.chip_iobase + 0xF8) &
+						     0xFB,
+					     sp->port.chip_iobase + 0xF8);
 				}
-				outb(inb(sp->port.chip_iobase + 0xF8) &
-					     0xFB,
-				     sp->port.chip_iobase + 0xF8);
 			} else if ((irqbits & 0x00000020) == 0) {
 				for (i = 0, bits = 1; i < 0x08;
 				     i++, bits <<= 1) {
@@ -3996,17 +4040,15 @@ extern int wch_ser_interrupt(struct wch_board *sb,
 				}
 				iir = READ_UART_IIR(sp) & 0x0f;
 
-				if (iir & UART_IIR_NO_INT) {
-					continue;
-				} else {
+				if (!(iir & UART_IIR_NO_INT)) {
 					handled = true;
 					spin_lock(&sp->port.lock);
 					ser_handle_port(sp, iir);
 					spin_unlock(&sp->port.lock);
+					outb(inb(sp->port.chip_iobase + 0xF8) &
+						     0xFB,
+					     sp->port.chip_iobase + 0xF8);
 				}
-				outb(inb(sp->port.chip_iobase + 0xF8) &
-					     0xFB,
-				     sp->port.chip_iobase + 0xF8);
 			} else if ((irqbits & 0x00000040) == 0) {
 				for (i = 0, bits = 1; i < 0x08;
 				     i++, bits <<= 1) {
@@ -4026,17 +4068,15 @@ extern int wch_ser_interrupt(struct wch_board *sb,
 				}
 				iir = READ_UART_IIR(sp) & 0x0f;
 
-				if (iir & UART_IIR_NO_INT) {
-					continue;
-				} else {
+				if (!(iir & UART_IIR_NO_INT)) {
 					handled = true;
 					spin_lock(&sp->port.lock);
 					ser_handle_port(sp, iir);
 					spin_unlock(&sp->port.lock);
+					outb(inb(sp->port.chip_iobase + 0xF8) &
+						     0xFB,
+					     sp->port.chip_iobase + 0xF8);
 				}
-				outb(inb(sp->port.chip_iobase + 0xF8) &
-					     0xFB,
-				     sp->port.chip_iobase + 0xF8);
 			} else if ((irqbits & 0x00000080) == 0) {
 				for (i = 0, bits = 1; i < 0x08;
 				     i++, bits <<= 1) {
@@ -4056,17 +4096,15 @@ extern int wch_ser_interrupt(struct wch_board *sb,
 				}
 				iir = READ_UART_IIR(sp) & 0x0f;
 
-				if (iir & UART_IIR_NO_INT) {
-					continue;
-				} else {
+				if (!(iir & UART_IIR_NO_INT)) {
 					handled = true;
 					spin_lock(&sp->port.lock);
 					ser_handle_port(sp, iir);
 					spin_unlock(&sp->port.lock);
+					outb(inb(sp->port.chip_iobase + 0xF8) &
+						     0xFB,
+					     sp->port.chip_iobase + 0xF8);
 				}
-				outb(inb(sp->port.chip_iobase + 0xF8) &
-					     0xFB,
-				     sp->port.chip_iobase + 0xF8);
 			} else {
 				break;
 			}
